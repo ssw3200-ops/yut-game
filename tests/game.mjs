@@ -20,7 +20,14 @@ async function api(op,data){let res=await worker.fetch(new Request('https://test
 let a=await api('create',{name:'아빠',capacity:2});assert.equal(a.status,200);
 let b=await api('join',{name:'친구',code:a.code});assert.equal(b.status,200);assert.equal(b.me,1);
 let first=await api('get',{code:a.code,token:a.token});assert.equal(first.players.length,2);
-let started=await api('start',{code:a.code,token:a.token,version:first.version});assert.equal(started.status,200);
+let selection=await api('start',{code:a.code,token:a.token,version:first.version});assert.equal(selection.status,200);assert.equal(selection.state.phase,'select');assert.deepEqual(selection.skins,[null,null]);
+assert.equal((await api('action',{code:a.code,token:a.token,version:selection.version,type:'roll'})).status,400);
+let chosen=await api('chooseSkin',{code:a.code,token:a.token,version:selection.version,skin:3});assert.equal(chosen.status,200);assert.deepEqual(chosen.skins,[3,null]);
+assert.equal((await api('chooseSkin',{code:a.code,token:b.token,version:selection.version,skin:3})).status,409);
+assert.equal((await api('chooseSkin',{code:a.code,token:b.token,version:chosen.version,skin:3})).status,400);
+assert.equal((await api('chooseSkin',{code:a.code,token:a.token,version:chosen.version,skin:5})).status,400);
+assert.equal((await api('chooseSkin',{code:a.code,token:b.token,version:chosen.version,skin:8})).status,400);
+let started=await api('chooseSkin',{code:a.code,token:b.token,version:chosen.version,skin:5});assert.equal(started.status,200);assert.equal(started.state.phase,'roll');assert.deepEqual(started.state.playerSkins,[3,5]);
 let unauthorized=await api('action',{code:a.code,token:b.token,version:started.version,type:'roll'});assert.equal(unauthorized.status,400);
 let roll=await api('action',{code:a.code,token:a.token,version:started.version,type:'roll'});assert.equal(roll.status,200);
 let stale=await api('action',{code:a.code,token:a.token,version:started.version,type:'roll'});assert.equal(stale.status,409);
@@ -42,16 +49,107 @@ for(const [match,capacity] of [['individual',3],['individual',4],['team',4]]){
  let notReady=await api('start',{code,token:clients[0].token,version:clients[0].version});assert.equal(notReady.status,400);
  for(let i=1;i<capacity;i++){let p=await api('join',{name:'P'+(i+1),code,skin:i});assert.equal(p.status,200);clients.push(p)}
  let over=await api('join',{name:'P5',code});assert.equal(over.status,400);
- let l=await api('get',{code,token:clients[0].token});assert.equal(l.players.length,capacity);assert.deepEqual(l.skins,[7,...Array.from({length:capacity-1},(_,i)=>i+1)]);
+ let l=await api('get',{code,token:clients[0].token});assert.equal(l.players.length,capacity);assert.deepEqual(l.skins,Array(capacity).fill(null));
  if(match==='team'){
   let denied=await api('partner',{code,token:clients[1].token,version:l.version,partner:3});assert.equal(denied.status,400);
   l=await api('partner',{code,token:clients[0].token,version:l.version,partner:3});assert.equal(l.status,200);
  }
- let g=await api('start',{code,token:clients[0].token,version:l.version});assert.equal(g.status,200);
- assert.equal(g.state.pieces.length,match==='team'?2:capacity);assert.deepEqual(g.state.playerSkins,l.skins);
+ let g=await api('start',{code,token:clients[0].token,version:l.version});assert.equal(g.status,200);assert.equal(g.state.phase,'select');
+ const picked=[7,1,5,2].slice(0,capacity);
+ for(let i=0;i<capacity;i++){g=await api('chooseSkin',{code,token:clients[i].token,version:g.version,skin:picked[i]});assert.equal(g.status,200);assert.deepEqual(g.skins,[...picked.slice(0,i+1),...Array(capacity-i-1).fill(null)]);}
+ assert.equal(g.state.phase,'roll');assert.equal(g.state.pieces.length,match==='team'?2:capacity);assert.deepEqual(g.state.playerSkins,picked);
  if(match==='team')assert.deepEqual(g.state.order,[0,1,3,2]);
  let rounds=0;while(g.state.winner===null&&rounds<600){const state=g.state;const res=await api('action',{code,token:clients[state.turn].token,version:g.version,type:state.phase==='roll'?'roll':'move',i:R.ai(state)});assert.equal(res.status,200,JSON.stringify(res));g=res;rounds++;if(rounds%25===0){for(const c of clients){let synced=await api('get',{code,token:c.token});assert.deepEqual(synced.state,g.state);assert.equal(synced.version,g.version)} }}
- assert.notEqual(g.state.winner,null);const restart=await api('restart',{code,token:clients[0].token,version:g.version});assert.equal(restart.status,200);assert.deepEqual(restart.state.playerSkins,g.state.playerSkins);assert.deepEqual(restart.state.playerTeams,g.state.playerTeams);assert.equal(restart.state.winner,null);
+ assert.notEqual(g.state.winner,null);const restart=await api('restart',{code,token:clients[0].token,version:g.version});assert.equal(restart.status,200);assert.equal(restart.state.phase,'select');assert.deepEqual(restart.skins,Array(capacity).fill(null));let again=restart;
+ for(let i=0;i<capacity;i++)again=await api('chooseSkin',{code,token:clients[i].token,version:again.version,skin:picked[capacity-i-1]});
+ assert.equal(again.status,200);assert.deepEqual(again.state.playerSkins,[...picked].reverse());assert.deepEqual(again.state.playerTeams,g.state.playerTeams);assert.equal(again.state.winner,null);
  console.log(match,capacity+' clients: confirmed full match, sync, authorization and restart');
 }
 assert(html.includes('2대2 팀전'));assert(html.includes('우주문어'));assert(html.includes('로켓펭귄'));assert(html.includes('soundBtn'));
+
+assert(html.includes('나만의 말 고르기'));assert(!html.includes('id="skinSeat"'));
+const race1=await api('create',{capacity:2}),race2=await api('join',{code:race1.code}),raceStart=await api('start',{code:race1.code,token:race1.token,version:race2.version});
+const race=await Promise.all([race1,race2].map(p=>api('chooseSkin',{code:race1.code,token:p.token,version:raceStart.version,skin:6})));
+assert.deepEqual(race.map(r=>r.status).sort(),[200,409]);
+const latest=await api('get',{code:race1.code,token:race1.token});assert.equal(latest.skins.filter(x=>x===6).length,1);assert.equal(latest.state.phase,'select');
+console.log('Character selection phases, duplicate rejection, concurrent claims and rematch passed');
+
+// Configurable lobby, guest replaces an AI, host permissions and AI turns.
+let host=await api('create',{name:'방장'});assert.equal(host.capacity,2);
+const codeMix=host.code;
+let mixed=await api('configure',{code:codeMix,token:host.token,version:host.version,match:'team',capacity:2,difficulty:'god'});
+assert.equal(mixed.status,200);assert.equal(mixed.capacity,4);assert.equal(mixed.state.match,'team');
+mixed=await api('fillAI',{code:codeMix,token:host.token,version:mixed.version});
+assert.deepEqual(mixed.aiLevels,[null,'god','god','god']);
+let guest=await api('join',{name:'친구',code:codeMix});assert.equal(guest.status,200);assert.equal(guest.me,1);assert.deepEqual(guest.aiLevels,[null,null,'god','god']);assert.equal(guest.players.length,4);
+assert.equal((await api('configure',{code:codeMix,token:guest.token,version:guest.version,match:'individual',capacity:2})).status,400);
+mixed=await api('configure',{code:codeMix,token:host.token,version:guest.version,match:'individual',capacity:2,difficulty:'hard'});assert.equal(mixed.players.length,2);assert.equal(mixed.state.match,'individual');
+mixed=await api('configure',{code:codeMix,token:host.token,version:mixed.version,match:'team',difficulty:'hard'});assert.equal(mixed.capacity,4);
+mixed=await api('addAI',{code:codeMix,token:host.token,version:mixed.version});assert.deepEqual(mixed.aiLevels,[null,null,'hard']);
+mixed=await api('removeAI',{code:codeMix,token:host.token,version:mixed.version});assert.deepEqual(mixed.aiLevels,[null,null]);
+mixed=await api('fillAI',{code:codeMix,token:host.token,version:mixed.version});
+mixed=await api('partner',{code:codeMix,token:host.token,version:mixed.version,partner:1});assert.equal(mixed.state.partner,1);
+mixed=await api('start',{code:codeMix,token:host.token,version:mixed.version});assert.equal(mixed.state.phase,'select');
+mixed=await api('chooseSkin',{code:codeMix,token:host.token,version:mixed.version,skin:7});assert.equal(mixed.state.phase,'select');
+mixed=await api('chooseSkin',{code:codeMix,token:guest.token,version:mixed.version,skin:5});assert.equal(mixed.state.phase,'roll');assert.equal(new Set(mixed.skins).size,4);assert.deepEqual(mixed.state.aiLevels,[null,null,'hard','hard']);assert.deepEqual(mixed.state.playerTeams,[0,0,1,1]);
+let tickCount=0,steps=0;const realNow=Date.now;let testNow=realNow();Date.now=()=>testNow;
+try{
+ while(mixed.state.phase!=='done'&&steps++<700){
+  testNow+=2000;
+  const state=mixed.state;
+  const isAI=mixed.aiLevels[state.turn];
+  const updated= isAI
+   ?await api('tick',{code:codeMix,token:guest.token,version:mixed.version})
+   :await api('action',{code:codeMix,token:state.turn===0?host.token:guest.token,version:mixed.version,type:state.phase==='roll'?'roll':'move',i:R.ai(state)});
+  assert.equal(updated.status,200,JSON.stringify(updated));assert(updated.version>mixed.version);mixed=updated;if(isAI)tickCount++;
+ }
+ assert.equal(mixed.state.phase,'done');assert(tickCount>0);
+}finally{Date.now=realNow}
+assert.equal((await api('tick',{code:codeMix,token:'fake',version:mixed.version})).status,400);
+for(const level of ['easy','medium','hard','god']){
+ let g=R.make(['사람','AI']);g.phase='move';g.roll=3;g.pieces[0][0]={p:2,h:[0,1]};g.pieces[1][0]={p:5,h:[0,1,2,3,4]};assert(R.options(g).some(o=>o.i===R.ai(g,level,()=>.2)));
+ if(level!=='easy')assert.equal(R.ai(g,level,()=>.2),0);
+}
+console.log('Online room configuration, AI add/remove, guest replacement, mixed team full game, four difficulty levels passed');
+
+// Motion metadata follows exactly the authoritative traversal and captures.
+for(const piece of [{p:0,h:[]},{p:5,h:[0,1,2,3,4]},{p:10,h:[9]},{p:23,h:[22]},{p:23,h:[27]},{p:19,h:[18]},{p:21,h:[5]}]){
+ for(const n of [-1,1,2,3,4,5]){
+  const expected=R.dest(piece,n),route=R.trace(piece,n);
+  assert.equal(route[0],piece.p);
+  if(expected)assert.equal(route.at(-1),expected.p);
+ }
+}
+let motion=R.make(['나','친구']);
+motion=R.act(motion,'roll',undefined,()=>.25);
+assert.equal(motion.lastRollActor,0);assert.equal(motion.roll,4);
+motion=R.act(motion,'move',0);assert.deepEqual(motion.lastMove.path,[0,1,2,3,4]);assert.equal(motion.lastMove.count,1);assert.equal(motion.lastMove.seq,motion.seq);
+assert.deepEqual(stacked.lastMove.path,[1,2,3]);assert.equal(stacked.lastMove.count,2);assert.deepEqual(stacked.lastMove.captured,[{side:1,count:1}]);
+assert(html.includes('id="motionLayer"'));assert(html.includes('flying-yut'));assert(html.includes('routeLayer'));assert(html.includes('drag-ghost'));
+console.log('Roll actor, move trace, existing capture and stack metadata verified');
+
+// Lobby redesign retains all supported modes and defers setup until a mode is selected.
+assert(html.includes('lobby-hero'));assert(html.includes('data:image/webp;base64,'));
+assert(html.includes('id="localBox"'));assert(html.includes('id="startLocal"'));
+for(const id of ['online','solo','local','create','join','nickname','soloDifficulty','playerCount','localDifficulty','closeLocal','closeOnline'])assert(html.includes('id="'+id+'"'));
+assert(!html.includes('id="onlineBox" class="onlinebox"'));
+console.log('New home lobby, mode settings and embedded cover art verified');
+
+// Explicit departure releases lobby seats, transfers host authority, and preserves active play with bots.
+let lh=await api('create',{name:'방장',capacity:3}),lg=await api('join',{code:lh.code,name:'친구'});
+let lleft=await api('leave',{code:lh.code,token:lh.token,version:lg.version});assert.equal(lleft.status,200);
+let promoted=await api('get',{code:lh.code,token:lg.token});assert.equal(promoted.me,0);assert.equal(promoted.host,0);assert.deepEqual(promoted.players,['친구']);
+let botFill=await api('fillAI',{code:lh.code,token:lg.token,version:promoted.version});assert.equal(botFill.status,200);
+let old=await api('create',{name:'처음 방장',capacity:2}),friend=await api('join',{code:old.code,name:'이어할 친구'});
+let sg=await api('start',{code:old.code,token:old.token,version:friend.version});
+sg=await api('chooseSkin',{code:old.code,token:old.token,version:sg.version,skin:0});
+sg=await api('chooseSkin',{code:old.code,token:friend.token,version:sg.version,skin:1});
+assert.equal(sg.state.phase,'roll');
+let leave=await api('leave',{code:old.code,token:old.token,version:sg.version});
+assert.equal(leave.status,200);
+let handover=await api('get',{code:old.code,token:friend.token});assert.equal(handover.host,1);assert.deepEqual(handover.aiLevels,['medium',null]);assert.equal(handover.state.turn,0);assert.deepEqual(handover.skins,[0,1]);
+assert.equal((await api('get',{code:old.code,token:old.token})).status,400);
+let savedNow=Date.now;Date.now=()=>savedNow()+10000;
+try{let advance=await api('tick',{code:old.code,token:friend.token,version:handover.version});assert.equal(advance.status,200);assert(advance.version>handover.version);}finally{Date.now=savedNow}
+assert(html.includes('id="resultSticks"'));assert(html.includes('id="familyNames"'));
+console.log('Room-leave, host handoff, bot takeover, new controls verified.');
