@@ -14,8 +14,8 @@ stacked.pieces[0][0]={p:1,h:[0]};stacked.pieces[0][1]={p:1,h:[0]};stacked.pieces
 stacked=R.act(stacked,'move',0);assert.equal(stacked.pieces[0][1].p,3);assert.equal(stacked.pieces[1][0].p,0);assert.equal(stacked.turn,0);
 let won=R.make(['A','B']);won.pieces[0]=[{p:20,h:[]},{p:20,h:[]},{p:20,h:[]},{p:19,h:[18]}];won.phase='move';won.roll=2;assert.equal(R.act(won,'move',3).winner,0);
 let max=0;for(let n=0;n<150;n++){let g=R.make(['A','B','C','D']),moves=0;while(g.winner===null&&moves<5000){g=R.act(g,g.phase==='roll'?'roll':'move',R.ai(g));moves++;}assert.notEqual(g.winner,null);max=Math.max(max,moves);}console.log('150 complete four-player games; maximum actions:',max);
-const sql=new DatabaseSync(':memory:');sql.exec(readFileSync(new URL('../drizzle/0000_rooms.sql',import.meta.url),'utf8'));
-const env={DB:{prepare(query){return {bind(...args){return{async run(){return{meta:{changes:Number(sql.prepare(query).run(...args).changes)}}},async first(){return sql.prepare(query).get(...args)}}}}}}};
+const sql=new DatabaseSync(':memory:');for(const file of ['0000_rooms.sql','0001_chat.sql','0002_chat_index.sql'])sql.exec(readFileSync(new URL('../drizzle/'+file,import.meta.url),'utf8'));
+const env={DB:{prepare(query){return {bind(...args){return{async run(){return{meta:{changes:Number(sql.prepare(query).run(...args).changes)}}},async first(){return sql.prepare(query).get(...args)},async all(){return {results:sql.prepare(query).all(...args)}}}}}}}};
 async function api(op,data){let res=await worker.fetch(new Request('https://test/api/'+op,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}),env);return {status:res.status,...await res.json()};}
 let a=await api('create',{name:'아빠',capacity:2});assert.equal(a.status,200);
 let b=await api('join',{name:'친구',code:a.code});assert.equal(b.status,200);assert.equal(b.me,1);
@@ -122,7 +122,8 @@ for(const piece of [{p:0,h:[]},{p:5,h:[0,1,2,3,4]},{p:10,h:[9]},{p:23,h:[22]},{p
 }
 let motion=R.make(['나','친구']);
 motion=R.act(motion,'roll',undefined,()=>.25);
-assert.equal(motion.lastRollActor,0);assert.equal(motion.roll,4);
+assert.equal(motion.lastRollActor,0);assert.equal(motion.lastRoll,4);assert.equal(motion.phase,'roll');assert.deepEqual(motion.queue,[4]);
+let toss=[.8,.2,.2,.8];motion=R.act(motion,'roll',undefined,()=>toss.shift());assert.deepEqual(motion.queue,[4,2]);assert.equal(motion.phase,'move');
 motion=R.act(motion,'move',0);assert.deepEqual(motion.lastMove.path,[0,1,2,3,4]);assert.equal(motion.lastMove.count,1);assert.equal(motion.lastMove.seq,motion.seq);
 assert.deepEqual(stacked.lastMove.path,[1,2,3]);assert.equal(stacked.lastMove.count,2);assert.deepEqual(stacked.lastMove.captured,[{side:1,count:1}]);
 assert(html.includes('id="motionLayer"'));assert(html.includes('flying-yut'));assert(html.includes('routeLayer'));assert(html.includes('drag-ghost'));
@@ -153,3 +154,19 @@ let savedNow=Date.now;Date.now=()=>savedNow()+10000;
 try{let advance=await api('tick',{code:old.code,token:friend.token,version:handover.version});assert.equal(advance.status,200);assert(advance.version>handover.version);}finally{Date.now=savedNow}
 assert(html.includes('id="resultSticks"'));assert(html.includes('id="familyNames"'));
 console.log('Room-leave, host handoff, bot takeover, new controls verified.');
+
+// Multiple bonus throws accumulate, then any legal result may be used in chosen order.
+let q=R.make(['A','B']);q=R.act(q,'roll',undefined,()=>.25);assert.equal(q.phase,'roll');assert.deepEqual(q.queue,[4]);q=R.act(q,'roll',undefined,()=>.8);assert.equal(q.phase,'roll');assert.deepEqual(q.queue,[4,5]);
+let last=[.8,.25,.25,.8];q=R.act(q,'roll',undefined,()=>last.shift());assert.equal(q.phase,'move');assert.deepEqual(q.queue,[4,5,2]);q=R.act(q,'chooseRoll',1);assert.equal(q.roll,5);q=R.act(q,'move',0);assert.equal(q.pieces[0][0].p,5);assert.equal(q.turn,0);assert.deepEqual(q.queue,[4,2]);q=R.act(q,'move',0);assert.equal(q.phase,'move');assert.deepEqual(q.queue,[2]);q=R.act(q,'move',0);assert.equal(q.turn,1);assert.equal(q.phase,'roll');assert.deepEqual(q.queue,[]);
+let c1=await api('create',{name:'채팅 테스트'}),c2=await api('join',{code:c1.code,name:'친구'});let c=await api('chatSend',{code:c1.code,token:c1.token,message:'안녕!'});assert.equal(c.status,200);assert.equal(c.messages[0].mine,true);assert.equal(c.messages[0].message,'안녕!');
+let recv=await api('chatGet',{code:c1.code,token:c2.token});assert.equal(recv.status,200);assert.equal(recv.messages[0].mine,false);assert.equal(recv.messages[0].name,'채팅 테스트');assert(!JSON.stringify(recv).includes(c1.token));
+assert.equal((await api('chatGet',{code:c1.code,token:'invalid'})).status,400);assert.equal((await api('chatSend',{code:c1.code,token:c1.token,message:'again'})).status,429);let sync=await api('get',{code:c1.code,token:c1.token});assert.equal(sync.version,c2.version);
+assert(html.includes('yut-physics-canvas'));assert(html.includes('cluster-3'));assert(html.includes('id="chatPanel"'));assert(html.includes('id="rollQueue"'));
+console.log('Queued rolls, explicit result choice, room chat authorization and independent game version verified.');
+
+// Individual surrender and two-human team agreement; opponents cannot consent for another team.
+let sv=R.make(['A','B','C','D'],'team',2);let vote=R.surrender(sv,0,[0,1,2,3]);assert.equal(vote.phase,'roll');assert.deepEqual(vote.surrenderVotes[0],[0]);let opposing=R.surrender(vote,1,[0,1,2,3]);assert.equal(opposing.winner,null);assert.deepEqual(opposing.surrenderVotes[1],[1]);let cancel=R.surrender(opposing,0,[0,1,2,3],true);assert.deepEqual(cancel.surrenderVotes[0],[]);vote=R.surrender(cancel,0,[0,1,2,3]);let vdone=R.surrender(vote,2,[0,1,2,3]);assert.equal(vdone.winner,1);assert.equal(vdone.winReason,'surrender');
+let single=R.make(['A','B','C']);single=R.surrender(single,0,[0,1,2]);assert.equal(single.winner,null);assert.equal(single.turn,1);single=R.act(single,'roll',undefined,()=>.4);assert.equal(single.turn,1);single=R.surrender(single,2,[0,1,2]);assert.equal(single.winner,1);
+let cpu=R.make(['A','B','C','D'],'team',2);cpu=R.surrender(cpu,0,[0,1]);assert.equal(cpu.winner,1);
+let sh=await api('create',{match:'team',name:'팀 방장'});const sc=[sh];for(let i=1;i<4;i++)sc.push(await api('join',{code:sh.code,name:'팀 친구 '+i}));let ss=await api('start',{code:sh.code,token:sh.token,version:sc[3].version});for(let i=0;i<4;i++)ss=await api('chooseSkin',{code:sh.code,token:sc[i].token,version:ss.version,skin:i});let ss1=await api('surrender',{code:sh.code,token:sh.token,version:ss.version});assert.equal(ss1.state.winner,null);let ss2=await api('surrender',{code:sh.code,token:sc[2].token,version:ss1.version});assert.equal(ss2.state.winner,1);assert.equal(ss2.state.winReason,'surrender');
+console.log('Individual surrender, two human team agreement, vote cancellation, AI partner and online team vote passed.');
