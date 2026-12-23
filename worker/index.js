@@ -123,6 +123,9 @@ const TTL=24*60*60*1000;
 const difficulty=v=>['easy','medium','hard','god'].includes(v)?v:'medium';
 const aiLevels=players=>players.map(p=>p.ai?difficulty(p.level):null);
 const hostIndex=players=>players.findIndex(p=>!p.ai);
+// A player whose browser stops polling is "away": AI covers the turn, and the seat stays theirs.
+const AWAY_MS=40*1000,SEEN_EVERY=10*1000;
+const isAway=(p,now,since)=>!!p&&!p.ai&&now-(p.seen??since??now)>AWAY_MS;
 function beginSelection(s,players){players.forEach(p=>p.skin=null);return {capacity:s.capacity,match:s.match||'individual',partner:s.partner??2,phase:'select',difficulty:difficulty(s.difficulty)};}
 function finishSelection(s,players){
  if(!players.filter(p=>!p.ai).every(p=>Number.isInteger(p.skin)))return s;
@@ -135,9 +138,17 @@ const name=(s)=>String(s||'').trim().slice(0,12)||'놀이 친구';
 const safeCode=(s)=>String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6);
 const randomCode=()=>Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[n%32]).join('');
 function roomResult(row,token){
+ const now=Date.now();
  let players=JSON.parse(row.players),state=JSON.parse(row.state),me=players.findIndex(p=>!p.ai&&p.token===token);
  if(me<0)throw Error('방 참가 정보가 없어요.');
- return {code:row.code,players:players.map(p=>p.name),skins:players.map(p=>Number.isInteger(p.skin)&&p.skin>=0&&p.skin<8?p.skin:null),aiLevels:aiLevels(players),host:hostIndex(players),me,state,version:row.version,capacity:state.capacity};
+ return {code:row.code,players:players.map(p=>p.name),skins:players.map(p=>Number.isInteger(p.skin)&&p.skin>=0&&p.skin<8?p.skin:null),aiLevels:aiLevels(players),away:players.map(p=>isAway(p,now,row.updated)),host:hostIndex(players),me,state,version:row.version,capacity:state.capacity};
+}
+// Record presence without changing the room version, so it never conflicts with a move.
+async function markSeen(env,row,players,token){
+ const i=players.findIndex(p=>!p.ai&&p.token===token),now=Date.now();
+ if(i<0||!players[i].sub&&now-(players[i].seen??0)<SEEN_EVERY)return;
+ const result=await env.DB.prepare("UPDATE yut_rooms SET players=json_remove(json_set(players,?,?),?) WHERE code=? AND version=?").bind('$['+i+'].seen',now,'$['+i+'].sub',row.code,row.version).run();
+ if(result.meta.changes){players[i].seen=now;delete players[i].sub;row.players=JSON.stringify(players);}
 }
 async function api(req,env){
  if(!env.DB)return json({error:'온라인 서버 준비 중입니다.'},503);
@@ -146,7 +157,7 @@ async function api(req,env){
  if(op==='create'){
   await env.DB.prepare('DELETE FROM yut_rooms WHERE code IN (SELECT code FROM yut_rooms WHERE updated<? LIMIT 20)').bind(Date.now()-TTL).run();
   await env.DB.prepare('DELETE FROM yut_chat WHERE id IN (SELECT id FROM yut_chat WHERE created<? LIMIT 100)').bind(Date.now()-TTL).run();
-  let match=body.match==='team'?'team':'individual',token=crypto.randomUUID(),players=[{name:name(body.name),token,skin:null}],state={capacity:match==='team'?4:Math.max(2,Math.min(4,Math.floor(Number(body.capacity)||2))),match,partner:2,phase:'lobby',difficulty:'medium'};
+  let match=body.match==='team'?'team':'individual',token=crypto.randomUUID(),players=[{name:name(body.name),token,skin:null,seen:Date.now()}],state={capacity:match==='team'?4:Math.max(2,Math.min(4,Math.floor(Number(body.capacity)||2))),match,partner:2,phase:'lobby',difficulty:'medium'};
   for(let i=0;i<6;i++){
    let code=randomCode(),row={code,players:JSON.stringify(players),state:JSON.stringify(state),version:0};
    let result=await env.DB.prepare('INSERT OR IGNORE INTO yut_rooms(code,state,players,version,updated) VALUES(?,?,?,?,?)').bind(code,row.state,row.players,0,Date.now()).run();
@@ -157,8 +168,9 @@ async function api(req,env){
  let row=await env.DB.prepare('SELECT * FROM yut_rooms WHERE code=? AND updated>?').bind(code,Date.now()-TTL).first();
  if(!row)throw Error('방이 없거나 만료되었어요.');
  let players=JSON.parse(row.players),s=JSON.parse(row.state);
- if(op==='get')return json(roomResult(row,token));
+ if(op==='get'){await markSeen(env,row,players,token);return json(roomResult(row,token));}
  if(req.method!=='POST')return json({error:'잘못된 요청입니다.'},405);
+ const now=Date.now(),since=row.updated;
  let me=players.findIndex(p=>!p.ai&&p.token===token);
  if(op==='chatGet'||op==='chatSend'){
   if(me<0)throw Error('방 참가자만 채팅할 수 있어요.');
@@ -166,7 +178,6 @@ async function api(req,env){
   if(op==='chatSend'){
    const message=String(body.message||'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,120);
    if(!message)throw Error('메시지를 입력해 주세요.');
-   const now=Date.now();
    const write=await env.DB.prepare('INSERT INTO yut_chat(room_code,sender_key,sender_name,message,created) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM yut_chat WHERE room_code=? AND sender_key=? AND created>?)').bind(code,key,players[me].name,message,now,code,key,now-950).run();
    if(!write.meta.changes)return json({error:'잠깐만 기다렸다 보내 주세요.'},429);
    await env.DB.prepare('DELETE FROM yut_chat WHERE room_code=? AND id NOT IN (SELECT id FROM yut_chat WHERE room_code=? ORDER BY id DESC LIMIT 50)').bind(code,code).run();
@@ -179,10 +190,11 @@ async function api(req,env){
   if(s.phase!=='lobby'||players.filter(p=>!p.ai).length>=s.capacity)throw Error('이미 시작했거나 인원이 가득 찼어요.');
   // A real guest can take an AI seat until the host starts the game.
   if(players.length>=s.capacity)players.pop();
-  token=crypto.randomUUID();let firstAI=players.findIndex(p=>p.ai);players.splice(firstAI===-1?players.length:firstAI,0,{name:name(body.name),token,skin:null});s.partner=2;
+  token=crypto.randomUUID();let firstAI=players.findIndex(p=>p.ai);players.splice(firstAI===-1?players.length:firstAI,0,{name:name(body.name),token,skin:null,seen:Date.now()});s.partner=2;
  }else{
   if(me<0)throw Error('방 참가 정보가 없어요.');
   if(Number(body.version)!==row.version)return json({error:'다른 플레이어가 먼저 움직였어요. 다시 확인해 주세요.'},409);
+   players[me].seen=now;delete players[me].sub;
    if(op==='leave'){
     if(s.phase==='lobby'){
      players.splice(me,1);s.partner=2;
@@ -225,15 +237,24 @@ async function api(req,env){
     s=finishSelection(s,players);
    }
   else if(op==='tick'){
-   if(!['roll','move'].includes(s.phase)||!players[s.turn]?.ai||Date.now()<(s.aiDueAt||0))return json(roomResult(row,token));
+   const gone=players.filter(p=>isAway(p,now,since));
+   if(s.phase==='select'&&gone.some(p=>!Number.isInteger(p.skin))){
+    const free=Array.from({length:8},(_,i)=>i).filter(i=>!players.some(p=>p.skin===i));
+    for(const p of gone)if(!Number.isInteger(p.skin))p.skin=free.splice(crypto.getRandomValues(new Uint32Array(1))[0]%free.length,1)[0];
+    s=finishSelection(s,players);
+   }else{
+   const actor=players[s.turn],cover=gone.includes(actor);
+   if(!['roll','move'].includes(s.phase)||!actor?.ai&&!cover||now<(s.aiDueAt||0))return json(roomResult(row,token));
+   if(cover&&!actor.sub){actor.sub=true;s.history.unshift(actor.name+'님이 자리를 비워 AI가 대신해요.');s.history=s.history.slice(0,8);}
    s=R.act(s,s.phase==='roll'?'roll':'move',s.phase==='move'?R.ai(s,difficulty(players[s.turn].level)):undefined,()=>crypto.getRandomValues(new Uint32Array(1))[0]/4294967296);
+   }
   }
   else if(op==='surrender'){s=R.surrender(s,me,players.map((p,i)=>p.ai?-1:i).filter(i=>i>=0),body.cancel===true);}
   else if(op==='action'){if(!['roll','move'].includes(s.phase)||s.turn!==me||players[s.turn]?.ai)throw Error('내 차례가 아니에요.');s=R.act(s,body.type,body.i,()=>crypto.getRandomValues(new Uint32Array(1))[0]/4294967296);}
   else if(op==='restart'){if(me!==hostIndex(players)||s.phase!=='done')throw Error('방장이 다시 시작할 수 있어요.');s=beginSelection(s,players);}
   else throw Error('잘못된 요청입니다.');
  }
- if(['roll','move'].includes(s.phase)&&players[s.turn]?.ai)s.aiDueAt=Date.now()+(s.event==='roll'?1750:850);
+ if(['roll','move'].includes(s.phase)&&(players[s.turn]?.ai||isAway(players[s.turn],now,since)))s.aiDueAt=Date.now()+(s.event==='roll'?1750:850);
  else delete s.aiDueAt;
  let updated={code,players:JSON.stringify(players),state:JSON.stringify(s),version:row.version+1};
  let result=await env.DB.prepare('UPDATE yut_rooms SET state=?,players=?,version=?,updated=? WHERE code=? AND version=?').bind(updated.state,updated.players,updated.version,Date.now(),code,row.version).run();
@@ -731,7 +752,7 @@ function client(){
   routePreview(target);
   $('modeLabel').textContent=(mode==='solo'?'AI 대결':mode==='local'?'가족 대결':'온라인 대결')+' · '+(isTeam?'2대2 팀전':s.names.length+'인 개인전')+(mode==='solo'?' · '+levels[s.difficulty||'medium']:'');
   $('turnTitle').replaceChildren(mascot(s.phase==='done'&&!animating?teamSkin(s.winner):pSkin(displayTurn),'turn-mascot'),E('span','',s.phase==='done'&&!animating?R.sideName(s,s.winner)+' 승리!':(isTeam?R.sideName(s,displayTeam)+' · ':'')+s.names[displayTurn]+' 차례'));
-  $('turnInstruction').textContent=animating==='roll'?'윷이 날아가요!':animating==='move'?'말이 이동하고 있어요!':s.phase==='done'?'경기가 끝났어요':!myTurn()?(mode==='online'&&room.aiLevels?.[turn]?'AI '+levels[room.aiLevels[turn]]+' 생각 중…':'상대가 놀고 있어요'):s.phase==='roll'?(s.queue?.length?'한 번 더 던져요!':'윷을 던져요!'):selected===null?'움직일 말을 골라요':'초록색 목적지를 눌러요';
+  $('turnInstruction').textContent=animating==='roll'?'윷이 날아가요!':animating==='move'?'말이 이동하고 있어요!':s.phase==='done'?'경기가 끝났어요':!myTurn()?(mode==='online'&&room.aiLevels?.[turn]?'AI '+levels[room.aiLevels[turn]]+' 생각 중…':mode==='online'&&room.away?.[turn]?'자리 비움 · AI가 대신해요':'상대가 놀고 있어요'):s.phase==='roll'?(s.queue?.length?'한 번 더 던져요!':'윷을 던져요!'):selected===null?'움직일 말을 골라요':'초록색 목적지를 눌러요';
   $('boardHint').textContent=s.phase==='move'&&play?(selected===null?'아래 팀 카드 또는 윷판에서 움직일 말을 누르세요.':'빛나는 목적지를 누르거나 말을 끌어 놓으세요.'):'';
   $('rollBtn').textContent=animating==='roll'?'윷 던지는 중…':animating==='move'?'말 이동 중…':s.phase==='move'?(play&&target?'말 이동하기':'말을 선택하세요'):(s.phase==='done'?'다시 한 판':s.queue?.length?'한 번 더 던지기':'윷 던지기');
   const pendingAll=s.queue?.length?s.queue:(s.phase==='move'&&s.roll!=null?[s.roll]:[]),pending=rollPending?pendingAll.slice(0,-1):pendingAll,queue=$('rollQueue');
@@ -831,7 +852,17 @@ function client(){
   $('startOnline').disabled=!host||room.players.length<need||actionBusy;$('startOnline').textContent=!host?'방장이 시작할 때까지 기다려요':room.players.length<need?'친구 '+(need-room.players.length)+'명 기다리는 중':'캐릭터 선택 시작';
  }
  function currentStatus(){return s?.phase==='lobby'?'waitStatus':s?.phase==='select'?'selectStatus':'gameStatus'}
- async function poll(epoch){if(mode!=='online'||!room||epoch!==pollEpoch)return;let current=room;if(!pollBusy&&!actionBusy){pollBusy=true;try{let data=await call('get',{code:current.code,token:current.token});if(epoch===pollEpoch&&room?.code===current.code){if(data.version!==room.version)accept(data,current.token);else if(room.aiLevels?.[s.turn]&&['roll','move'].includes(s.phase)&&Date.now()>(s.aiDueAt||0)+1000)render();setStatus(currentStatus());}}catch(e){if(epoch===pollEpoch)setStatus(currentStatus(),e.message+' (다시 연결 중)',true)}finally{pollBusy=false}}
+ // Ask the server to cover a player who has stopped responding.
+ function coverAway(data,epoch){
+  const away=data.away||[],changed=JSON.stringify(away)!==JSON.stringify(room.away||[]);room.away=away;
+  const needed=s.phase==='select'?away.some((v,i)=>v&&!Number.isInteger(data.skins[i])):['roll','move'].includes(s.phase)&&away[s.turn];
+  if(changed&&!needed&&['roll','move'].includes(s.phase)&&!animating)render();
+  if(!needed)return false;
+  if(changed&&s.phase!=='select'&&!animating)render();
+  if(!animating&&Date.now()>=(s.aiDueAt||0)){const version=room.version;call('tick',{code:room.code,token:room.token,version}).then(next=>{if(epoch===pollEpoch&&room?.version===version&&!actionBusy)accept(next,room.token)}).catch(()=>{});}
+  return true;
+ }
+ async function poll(epoch){if(mode!=='online'||!room||epoch!==pollEpoch)return;let current=room;if(!pollBusy&&!actionBusy){pollBusy=true;try{let data=await call('get',{code:current.code,token:current.token});if(epoch===pollEpoch&&room?.code===current.code){if(data.version!==room.version)accept(data,current.token);else if(coverAway(data,epoch));else if(room.aiLevels?.[s.turn]&&['roll','move'].includes(s.phase)&&Date.now()>(s.aiDueAt||0)+1000)render();setStatus(currentStatus());}}catch(e){if(epoch===pollEpoch)setStatus(currentStatus(),e.message+' (다시 연결 중)',true)}finally{pollBusy=false}}
   if(epoch===pollEpoch){loadChat();setTimeout(()=>poll(epoch),document.hidden?3000:1000);}
  }
  async function connect(op){if(waiting)return;unlockAudio();let payload={name:name(),code:code($('joinCode').value)};if(op==='join'&&payload.code.length!==6){setStatus('homeStatus','방 코드를 6자리 입력해 주세요.',true);return;}waiting=true;$('solo').disabled=$('local').disabled=$('online').disabled=$('create').disabled=$('join').disabled=$('closeOnline').disabled=$('startLocal').disabled=true;setStatus('homeStatus','연결하는 중…');try{const data=await call(op,payload);mode='online';resetView();room=null;accept(data);poll(++pollEpoch);setStatus('homeStatus');}catch(e){setStatus('homeStatus',e.message,true)}finally{waiting=false;$('solo').disabled=$('local').disabled=$('online').disabled=$('create').disabled=$('join').disabled=$('closeOnline').disabled=$('startLocal').disabled=false}}

@@ -170,3 +170,28 @@ let single=R.make(['A','B','C']);single=R.surrender(single,0,[0,1,2]);assert.equ
 let cpu=R.make(['A','B','C','D'],'team',2);cpu=R.surrender(cpu,0,[0,1]);assert.equal(cpu.winner,1);
 let sh=await api('create',{match:'team',name:'팀 방장'});const sc=[sh];for(let i=1;i<4;i++)sc.push(await api('join',{code:sh.code,name:'팀 친구 '+i}));let ss=await api('start',{code:sh.code,token:sh.token,version:sc[3].version});for(let i=0;i<4;i++)ss=await api('chooseSkin',{code:sh.code,token:sc[i].token,version:ss.version,skin:i});let ss1=await api('surrender',{code:sh.code,token:sh.token,version:ss.version});assert.equal(ss1.state.winner,null);let ss2=await api('surrender',{code:sh.code,token:sc[2].token,version:ss1.version});assert.equal(ss2.state.winner,1);assert.equal(ss2.state.winReason,'surrender');
 console.log('Individual surrender, two human team agreement, vote cancellation, AI partner and online team vote passed.');
+{
+ // Away player: AI covers the turn, the seat is kept, and play resumes when they return.
+ const clock=Date.now;let at=clock();Date.now=()=>at;
+ try{
+  const a=await api('create',{name:'가',capacity:2}),b=await api('join',{code:a.code,name:'나'}),code=a.code;
+  const poll=t=>api('get',{code,token:t}),pass=async(ms,...tokens)=>{for(let k=0;k<ms;k+=5000){at+=5000;for(const t of tokens)await poll(t);}};
+  let r=await api('start',{code,token:a.token,version:b.version});
+  r=await api('chooseSkin',{code,token:a.token,version:r.version,skin:0});
+  assert.equal((await api('tick',{code,token:a.token,version:r.version})).state.phase,'select');
+  await pass(45000,a.token);
+  r=await api('tick',{code,token:a.token,version:r.version});assert.equal(r.state.phase,'roll');assert.notEqual(r.skins[1],0);assert.deepEqual(r.away,[false,true]);
+  await poll(b.token);r=await poll(a.token);assert.deepEqual(r.away,[false,false]);
+  const mine=async(token,seat)=>{let n=0;while(r.state.turn===seat&&r.state.phase!=='done'&&n++<60){const o=r.state.phase==='move'?R.options(r.state)[0].i:undefined;r=await api('action',{code,token,version:r.version,type:r.state.phase,i:o});assert.equal(r.status,200);}};
+  await mine(a.token,0);assert.equal(r.state.turn,1);
+  let v=r.version;await pass(120000,a.token,b.token);assert.equal((await api('tick',{code,token:a.token,version:v})).version,v,'a present but slow player keeps the turn');
+  await pass(30000,a.token);assert.equal((await api('tick',{code,token:a.token,version:v})).version,v,'short absence keeps the turn');
+  await pass(20000,a.token);r=await api('tick',{code,token:a.token,version:v});assert.equal(r.version,v+1);assert(r.state.history.some(h=>h.includes('나님이 자리를 비워')));
+  let n=0;while(r.state.turn===1&&n++<60){at+=2000;r=await api('tick',{code,token:a.token,version:r.version});assert.equal(r.status,200);}
+  assert.equal(r.state.turn,0);assert.equal(r.aiLevels[1],null);
+  await mine(a.token,0);await poll(b.token);r=await poll(b.token);assert.deepEqual(r.away,[false,false]);
+  v=r.version;at+=5000;assert.equal((await api('tick',{code,token:a.token,version:v})).version,v);
+  r=await api('action',{code,token:b.token,version:v,type:'roll'});assert.equal(r.status,200,'returned player acts again');
+ }finally{Date.now=clock}
+ console.log('Away player: automatic character pick, AI cover, slow player protection and return passed.');
+}
